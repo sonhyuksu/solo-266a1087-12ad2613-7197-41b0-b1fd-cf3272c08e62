@@ -22,11 +22,13 @@
 
 from __future__ import annotations
 
+import bisect
 import csv
 import io
 import re
+from collections import deque
 from dataclasses import dataclass
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 # ---- 状态常量 -----------------------------------------------------------
 WATER = 1      # 积水
@@ -248,18 +250,24 @@ def _dedupe(frames: Iterable[str]) -> List[str]:
     return out
 
 
-def compute(
+@dataclass
+class Survey:
+    """坐标压缩后的核查剖分（不含任何 Web 依赖）。"""
+
+    bbox: Tuple[int, int, int, int]
+    xs: List[int]
+    ys: List[int]
+    # grid[j][i] = (pre_state, post_state, pre_frames, post_frames)
+    grid: List[List[Tuple[int, int, Tuple[str, ...], Tuple[str, ...]]]]
+    period_meta: Dict[str, dict]
+
+
+def build_survey(
     records_by_period: Dict[str, Sequence[Record]],
     bbox: Tuple[int, int, int, int],
     exclusions: Optional[Dict[str, Sequence[str]]] = None,
-) -> dict:
-    """按业务规则计算核查结果。
-
-    :param records_by_period: {"pre": [Record...], "post": [Record...]}
-    :param bbox: (xmin, ymin, xmax, ymax)，整数米
-    :param exclusions: 每期临时排除的片号列表
-    :return: 可直接 JSON 序列化的结果字典
-    """
+) -> Survey:
+    """按核查矩形与全部判读矩形边做坐标压缩，返回剖分结果。"""
     bx0, by0, bx1, by1 = bbox
     exclusions = exclusions or {}
 
@@ -314,6 +322,32 @@ def compute(
             row.append((pre_state, post_state, pre_frames, post_frames))
         grid.append(row)
 
+    return Survey(bbox=bbox, xs=xs, ys=ys, grid=grid, period_meta=period_meta)
+
+
+def compute(
+    records_by_period: Dict[str, Sequence[Record]],
+    bbox: Tuple[int, int, int, int],
+    exclusions: Optional[Dict[str, Sequence[str]]] = None,
+) -> dict:
+    """按业务规则计算面积核查结果。
+
+    :param records_by_period: {"pre": [Record...], "post": [Record...]}
+    :param bbox: (xmin, ymin, xmax, ymax)，整数米
+    :param exclusions: 每期临时排除的片号列表
+    :return: 可直接 JSON 序列化的结果字典
+    """
+    return _result_from_survey(build_survey(records_by_period, bbox, exclusions))
+
+
+def _result_from_survey(survey: Survey) -> dict:
+    bx0, by0, bx1, by1 = survey.bbox
+    xs, ys = survey.xs, survey.ys
+    grid = survey.grid
+    nx = len(xs) - 1
+    ny = len(ys) - 1
+    period_meta = survey.period_meta
+
     # 3) 同行合并同键（状态 + 两期命中片号均相同）的连续单元为区块
     blocks: List[dict] = []
     table = {
@@ -352,7 +386,6 @@ def compute(
     bbox_area = (bx1 - bx0) * (by1 - by0)
     summed = sum(table[p][q]["area"] for p in STATE_ORDER for q in STATE_ORDER)
     assert summed == bbox_area, f"面积对账失败：{summed} != {bbox_area}"
-
     matrix = []
     for pre in STATE_ORDER:
         row_out = []
@@ -389,6 +422,406 @@ def compute(
             "y_edges": len(ys),
         },
         "periods": period_meta,
+    }
+
+
+# ---- 连通核查 -----------------------------------------------------------
+# 判读状态到连通语义：
+#   WATER                  -> 确定可通行
+#   DRY                    -> 确定不可通行
+#   CONFLICT / MISSING     -> 不确定：既可能可通行，也可能不可通行
+UNCERTAIN_STATES = (CONFLICT, MISSING)
+
+VERDICT_CONNECTED = "connected"        # 已证实
+VERDICT_DISCONNECTED = "disconnected"  # 不连通
+VERDICT_PENDING = "pending"            # 待核
+VERDICT_WITHDRAWN = "withdrawn"        # 选点不能确认为积水，结论撤下
+
+VERDICT_LABELS: Dict[str, str] = {
+    VERDICT_CONNECTED: "已证实",
+    VERDICT_DISCONNECTED: "不连通",
+    VERDICT_PENDING: "待核",
+    VERDICT_WITHDRAWN: "已撤下",
+}
+
+MEASURED_DRY = "dry"
+MEASURED_WATER = "water"
+MEASURED_LABELS: Dict[str, str] = {
+    MEASURED_DRY: "干地",
+    MEASURED_WATER: "积水",
+}
+
+# 只经「确定积水」即可通行的集合；把冲突/缺判也当作可通行的集合
+CERTAIN_PASSABLE = frozenset({WATER})
+OPTIMISTIC_PASSABLE = frozenset({WATER, CONFLICT, MISSING})
+
+
+def _parse_rect_fields(rect: dict) -> Tuple[int, int, int, int]:
+    """校验矩形四个整数米坐标；非法时抛 ValueError（消息可直接展示）。"""
+    values: List[int] = []
+    for key in ("xmin", "ymin", "xmax", "ymax"):
+        raw = rect.get(key)
+        text = str(raw).strip() if raw is not None else ""
+        if not _INT_RE.match(text):
+            raise ValueError(f"矩形 {key} 必须是整数米，收到：{raw!r}")
+        values.append(int(text))
+    xmin, ymin, xmax, ymax = values
+    if xmin >= xmax or ymin >= ymax:
+        raise ValueError("矩形无效：要求 xmin<xmax 且 ymin<ymax")
+    return xmin, ymin, xmax, ymax
+
+
+def make_measured_rect(rect: dict) -> dict:
+    """校验并规范化一个实测矩形；非法时抛 ValueError。"""
+    xmin, ymin, xmax, ymax = _parse_rect_fields(rect)
+    kind = rect.get("kind")
+    if kind not in (MEASURED_DRY, MEASURED_WATER):
+        raise ValueError("实测结果必须是「干地」或「积水」")
+    return {"xmin": xmin, "ymin": ymin, "xmax": xmax, "ymax": ymax, "kind": kind}
+
+
+def _refine_survey(survey: Survey, measured: Sequence[dict]) -> Survey:
+    """把实测矩形的边并入剖分网格，使每个单元要么整体在矩形内、要么在外。
+
+    实测矩形可能切过原有判读区块；不细化就会把实测结果错误地套到整个
+    区块上。细化后仍按「左/下边界计入、右/上不计入」判定覆盖。
+    """
+    xs_old, ys_old = survey.xs, survey.ys
+    xs_set = set(xs_old)
+    ys_set = set(ys_old)
+    for rect in measured:
+        xs_set.update((rect["xmin"], rect["xmax"]))
+        ys_set.update((rect["ymin"], rect["ymax"]))
+    xs = sorted(xs_set)
+    ys = sorted(ys_set)
+    if xs == xs_old and ys == ys_old:
+        return survey
+
+    def old_index(edges: List[int], value: int) -> int:
+        return min(max(bisect.bisect_right(edges, value) - 1, 0), len(edges) - 2)
+
+    grid: List[List[Tuple[int, int, Tuple[str, ...], Tuple[str, ...]]]] = []
+    for j in range(len(ys) - 1):
+        oj = old_index(ys_old, ys[j])
+        row: List[Tuple[int, int, Tuple[str, ...], Tuple[str, ...]]] = []
+        for i in range(len(xs) - 1):
+            oi = old_index(xs_old, xs[i])
+            row.append(survey.grid[oj][oi])
+        grid.append(row)
+    return Survey(
+        bbox=survey.bbox,
+        xs=xs,
+        ys=ys,
+        grid=grid,
+        period_meta=survey.period_meta,
+    )
+
+
+def check_connectivity(
+    survey: Survey,
+    point_a: Optional[Tuple[int, int]],
+    point_b: Optional[Tuple[int, int]],
+    measured: Optional[Sequence[dict]] = None,
+) -> dict:
+    """按同一份判读核查两点是否连通。
+
+    连通规则：四点邻接，两个区块必须共享一段正长度的边才相连（仅角点相接
+    不算）。判读区块的覆盖范围包含其左/下边界，不包含右/上边界；实测矩形
+    同样只覆盖其内部（左/下设边界计入、右/上不计入），只补矩形内的冲突和
+    缺判，不改变已有确定判读。
+
+    :param survey: build_survey() 的结果（已含排除影像）
+    :param point_a: (x, y) 整数米，可为 None
+    :param point_b: (x, y) 整数米，可为 None
+    :param measured: 已规范化的实测矩形（见 make_measured_rect）
+    :return: 可直接 JSON 序列化的连通核查结果
+    """
+    bx0, by0, bx1, by1 = survey.bbox
+    xs, ys = survey.xs, survey.ys
+    nx = len(xs) - 1
+    ny = len(ys) - 1
+    measured = list(measured or [])
+    if measured:
+        # 实测矩形边并入网格，避免把实测结果套到被切开的整个判读区块
+        survey = _refine_survey(survey, measured)
+        xs, ys = survey.xs, survey.ys
+        nx = len(xs) - 1
+        ny = len(ys) - 1
+    points = {"a": point_a, "b": point_b}
+
+    def locate(point: Optional[Tuple[int, int]]) -> Optional[Tuple[int, int]]:
+        if point is None:
+            return None
+        x, y = point
+        if not (bx0 <= x <= bx1 and by0 <= y <= by1):
+            return None
+        i = min(max(bisect.bisect_right(xs, x) - 1, 0), nx - 1)
+        j = min(max(bisect.bisect_right(ys, y) - 1, 0), ny - 1)
+        return i, j
+
+    # 实测矩形覆盖到的网格单元：取单元中点判断是否落在矩形内，
+    # 从而天然满足「左边和下边计入、右边和上边除外」。
+    measured_cells: Dict[Tuple[int, int], str] = {}
+    for rect in measured:
+        for j in range(ny):
+            cy = (ys[j] + ys[j + 1]) / 2.0
+            if not (rect["ymin"] <= cy < rect["ymax"]):
+                continue
+            for i in range(nx):
+                cx = (xs[i] + xs[i + 1]) / 2.0
+                if rect["xmin"] <= cx < rect["xmax"]:
+                    measured_cells[(i, j)] = rect["kind"]
+
+    def state_of(i: int, j: int) -> int:
+        """实测只补冲突和缺判；已有确定判读（积水/干地）不受实测影响。"""
+        base = survey.grid[j][i][1]
+        if base in UNCERTAIN_STATES and (i, j) in measured_cells:
+            return WATER if measured_cells[(i, j)] == MEASURED_WATER else DRY
+        return base
+
+    def neighbors(i: int, j: int) -> Iterable[Tuple[int, int]]:
+        # 四点邻接：共享一段正长度边，角点相接不算相连
+        if i > 0:
+            yield i - 1, j
+        if i < nx - 1:
+            yield i + 1, j
+        if j > 0:
+            yield i, j - 1
+        if j < ny - 1:
+            yield i, j + 1
+
+    def component(
+        start: Tuple[int, int],
+        passable: Iterable[int],
+        blocked_cells: Iterable[Tuple[int, int]] = (),
+    ) -> Set[Tuple[int, int]]:
+        passable = set(passable)
+        blocked = set(blocked_cells)
+        seen = {start}
+        queue = deque([start])
+        while queue:
+            i, j = queue.popleft()
+            for nb in neighbors(i, j):
+                if nb in seen or nb in blocked:
+                    continue
+                if state_of(*nb) in passable:
+                    seen.add(nb)
+                    queue.append(nb)
+        return seen
+
+    def group_cells(cell_set: Set[Tuple[int, int]], group_type: int) -> List[dict]:
+        """把同类型的单元按共边并成片区，给出外接最小矩形与组成矩形。"""
+        seen: Set[Tuple[int, int]] = set()
+        groups: List[dict] = []
+        for start in sorted(cell_set):
+            if start in seen:
+                continue
+            comp = {start}
+            seen.add(start)
+            queue = deque([start])
+            while queue:
+                i, j = queue.popleft()
+                for nb in neighbors(i, j):
+                    if nb in cell_set and nb not in seen:
+                        seen.add(nb)
+                        comp.add(nb)
+                        queue.append(nb)
+            group = _describe_group(comp, survey)
+            group["type"] = STATE_LABELS[group_type]
+            group["types"] = [STATE_LABELS[group_type]]
+            groups.append(group)
+        groups.sort(key=lambda g: (g["ymin"], g["xmin"]))
+        return groups
+
+    # ---- 选点状态 --------------------------------------------------------
+    point_report: Dict[str, dict] = {}
+    for name, point in points.items():
+        loc = locate(point)
+        if point is None:
+            point_report[name] = {"point": None, "valid": False, "reason": "未填写选点"}
+            continue
+        if loc is None:
+            point_report[name] = {
+                "point": list(point), "valid": False,
+                "reason": "选点不在核查范围内",
+            }
+            continue
+        pre_s, _, _, post_frames = survey.grid[loc[1]][loc[0]]
+        base_post_s = survey.grid[loc[1]][loc[0]][1]
+        post_s = state_of(*loc)
+        measured_applied = post_s != base_post_s
+        # 选点自身必须是确定积水；只有实测能把冲突/缺判补成积水
+        valid = post_s == WATER
+        report = {
+            "point": list(point),
+            "valid": valid,
+            "cell": {
+                "xmin": xs[loc[0]], "ymin": ys[loc[1]],
+                "xmax": xs[loc[0] + 1], "ymax": ys[loc[1] + 1],
+            },
+            "pre_state": pre_s,
+            "pre_label": STATE_LABELS[pre_s],
+            "post_state": post_s,
+            "post_label": STATE_LABELS[post_s],
+            "measured_applied": measured_applied,
+            "post_frames": list(post_frames),
+        }
+        if not valid:
+            if measured_applied:
+                report["reason"] = "该点经实测标为干地，不能确认为积水"
+            elif base_post_s == DRY:
+                report["reason"] = "该点灾后判读为干地，不能确认为积水"
+            else:
+                report["reason"] = (
+                    f"该点灾后为{STATE_LABELS[base_post_s]}，"
+                    "且未被实测补为积水，不能确认为积水"
+                )
+        point_report[name] = report
+
+    invalid_names = [n for n in ("a", "b") if not point_report[n]["valid"]]
+
+    def collect_groups(state: int) -> List[dict]:
+        cell_set = {
+            (i, j) for j in range(ny) for i in range(nx) if state_of(i, j) == state
+        }
+        return group_cells(cell_set, state) if cell_set else []
+
+    conflict_groups = collect_groups(CONFLICT)
+    missing_groups = collect_groups(MISSING)
+    uncertain_groups = conflict_groups + missing_groups
+
+    def public_groups(groups: Sequence[dict]) -> List[dict]:
+        return [{k: v for k, v in g.items() if k != "cells"} for g in groups]
+
+    result: dict = {
+        "points": point_report,
+        "measured": measured,
+        "verdict": VERDICT_PENDING,
+        "verdict_label": VERDICT_LABELS[VERDICT_PENDING],
+        "summary": "",
+        "must_cut_groups": [],
+        "has_necessary_group": False,
+        "conflict_groups": public_groups(conflict_groups),
+        "missing_groups": public_groups(missing_groups),
+        "uncertain_groups": public_groups(uncertain_groups),
+        "state_labels": {str(k): v for k, v in STATE_LABELS.items()},
+        "measured_labels": dict(MEASURED_LABELS),
+    }
+
+    if invalid_names:
+        missing_points = [n for n in invalid_names if point_report[n]["point"] is None]
+        if missing_points:
+            names = "、".join("选点" + n.upper() for n in missing_points)
+            result["summary"] = f"请补齐{names}的整数米坐标后核查连通。"
+            result["awaiting_points"] = True
+            return result
+        names = "、".join("选点" + n.upper() for n in invalid_names)
+        reasons = "；".join(point_report[n]["reason"] for n in invalid_names)
+        result["verdict"] = VERDICT_WITHDRAWN
+        result["verdict_label"] = VERDICT_LABELS[VERDICT_WITHDRAWN]
+        result["summary"] = f"{names} 不能确认为积水（{reasons}），连通结论已撤下。"
+        result["withdrawn"] = True
+        return result
+
+    loc_a = locate(point_a)
+    loc_b = locate(point_b)
+    assert loc_a is not None and loc_b is not None
+
+    water_reach = component(loc_a, CERTAIN_PASSABLE)
+    if loc_b in water_reach:
+        result["verdict"] = VERDICT_CONNECTED
+        result["verdict_label"] = VERDICT_LABELS[VERDICT_CONNECTED]
+        result["summary"] = "只经确定积水即可连通，两点相通已证实。"
+        return result
+
+    uncertain_reach = component(loc_a, OPTIMISTIC_PASSABLE)
+    if loc_b not in uncertain_reach:
+        result["verdict"] = VERDICT_DISCONNECTED
+        result["verdict_label"] = VERDICT_LABELS[VERDICT_DISCONNECTED]
+        result["summary"] = (
+            "即使把冲突和缺判都当作可通行，两点仍走不通，判为不连通。"
+        )
+        return result
+
+    # 待核：逐个把一片冲突/缺判片区单独判成干地（其余仍可通行），
+    # 若两点因此断开，则该片区是「单独判成干地就会断开两点」的必经片区。
+    # 「单独」指该片区之外全部按可通行处理，因此面积更大、包含其他
+    # 片区通道的片区不会因为「内部另有通道」被误判。
+    must_cut: List[dict] = []
+    for group in uncertain_groups:
+        comp = set(group["cells"])
+        if loc_b not in component(loc_a, OPTIMISTIC_PASSABLE, comp):
+            must_cut.append(group)
+    result["must_cut_groups"] = public_groups(must_cut)
+    result["has_necessary_group"] = bool(must_cut)
+    if must_cut:
+        result["summary"] = (
+            "确定积水尚不能连通；下列冲突/缺判片区只要单独判成干地就会断开两点。"
+        )
+    else:
+        result["summary"] = (
+            "确定积水尚不能连通，且不存在「单独判成干地就会断开两点」的冲突/缺判片区："
+            "没有单片必经，仍需多个片区共同判定或补充实测。"
+        )
+    return result
+
+
+def _describe_group(cells: Set[Tuple[int, int]], survey: Survey) -> dict:
+    """把一个共边连通片区汇总为外接矩形与组成矩形描述。"""
+    xs, ys = survey.xs, survey.ys
+    xmin = min(xs[i] for i, _ in cells)
+    xmax = max(xs[i + 1] for i, _ in cells)
+    ymin = min(ys[j] for _, j in cells)
+    ymax = max(ys[j + 1] for _, j in cells)
+
+    # 组成矩形：先按网格行求同状态的最大横向条带，再把上下相邻且
+    # x 范围、状态相同的条带纵向合并，得到不重叠的最大矩形。
+    row_runs: Dict[int, List[Tuple[int, int, int]]] = {}
+    for j in sorted({j for _, j in cells}):
+        row_idx = sorted(i for i, jj in cells if jj == j)
+        starts = [row_idx[0]]
+        for prev, cur in zip(row_idx, row_idx[1:]):
+            if cur != prev + 1:
+                starts.append(cur)
+        bounds = starts + [None]
+        for k in range(len(starts)):
+            start = bounds[k]
+            end = (bounds[k + 1] if bounds[k + 1] is not None else row_idx[-1] + 1)
+            state = survey.grid[j][start][1]
+            row_runs.setdefault(j, []).append((start, end, state))
+
+    merged: List[dict] = []
+    previous: Dict[Tuple[int, int, int], dict] = {}
+    for j in sorted(row_runs):
+        current: Dict[Tuple[int, int, int], dict] = {}
+        for start, end, state in row_runs[j]:
+            key = (start, end, state)
+            if key in previous:
+                rect = previous[key]
+                rect["ymax"] = ys[j + 1]
+            else:
+                rect = {
+                    "xmin": xs[start],
+                    "ymin": ys[j],
+                    "xmax": xs[end],
+                    "ymax": ys[j + 1],
+                    "types": [STATE_LABELS[state]],
+                }
+                merged.append(rect)
+            current[key] = rect
+        previous = current
+
+    for rect in merged:
+        rect["area"] = (rect["xmax"] - rect["xmin"]) * (rect["ymax"] - rect["ymin"])
+    return {
+        "xmin": xmin,
+        "ymin": ymin,
+        "xmax": xmax,
+        "ymax": ymax,
+        "area": (xmax - xmin) * (ymax - ymin),
+        "cell_count": len(cells),
+        "cells": sorted(cells),
+        "pieces": merged,
     }
 
 

@@ -105,3 +105,37 @@ table.blocks td.frames { max-width: 260px; word-break: break-all; }
 @media (max-width: 900px) {
   .period-grid { grid-template-columns: 1fr; }
 }
+.connect-summary {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  border: 1px solid #d5e0ec; border-radius: 8px; padding: 12px 16px; margin-bottom: 14px;
+  background: #f6f9fc; font-size: 14px;
+}
+.verdict-badge {
+  display: inline-block; border-radius: 999px; padding: 3px 14px;
+  font-size: 14px; font-weight: 700; color: #fff;
+}
+.verdict-connected { border-color: #9fd6b4; background: #eefaf2; }
+.verdict-connected .verdict-badge { background: #1c7c46; }
+.verdict-disconnected { border-color: #f0b9b3; background: #fdf3f1; }
+.verdict-disconnected .verdict-badge { background: #b42318; }
+.verdict-pending { border-color: #efd49a; background: #fffaf0; }
+.verdict-pending .verdict-badge { background: #b26a00; }
+.verdict-withdrawn { border-color: #cbd4de; background: #f4f6f8; }
+.verdict-withdrawn .verdict-badge { background: #52606d; }
+.connect-points { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 8px; }
+.point-card { border: 1px solid #dde4ec; border-radius: 8px; padding: 10px 14px; background: #fbfcfe; font-size: 13px; }
+.point-card h4 { margin: 0 0 6px; font-size: 14px; }
+.point-card p { margin: 3px 0; }
+.point-card.ok { border-left: 4px solid #1c7c46; }
+.point-card.bad, .point-card.invalid { border-left: 4px solid #b42318; background: #fdf6f5; }
+.bad-text { color: #b42318; font-weight: 600; }
+.measured-box { margin-top: 16px; border-top: 1px dashed #cbd4de; padding-top: 12px; }
+.measured-box h3 { margin: 0 0 10px; font-size: 14px; }
+.measured-box select {
+  padding: 8px 10px; border: 1px solid #cbd4de; border-radius: 6px; font-size: 14px;
+  background: #fff;
+}
+#connect-groups h3 { font-size: 14px; margin: 16px 0 6px; }
+@media (max-width: 900px) {
+  .connect-points { grid-template-columns: 1fr; }
+}

@@ -129,5 +129,121 @@ class AppFlowTests(unittest.TestCase):
         self.assertIn("片号", sample.data.decode("utf-8"))
 
 
+class ConnectivityFlowTests(unittest.TestCase):
+    def setUp(self):
+        app.config["TESTING"] = True
+        self.client = app.test_client()
+        self.client.post("/api/bbox", json={
+            "xmin": 0, "ymin": 0, "xmax": 100, "ymax": 100,
+        })
+        self._post_csv("pre", HEADER + "PRE,5,0,0,100,100,干地\n")
+        self._post_csv("post", HEADER
+                       + "L,5,0,0,40,100,积水\n"
+                       + "R,5,60,0,100,100,积水\n")
+
+    def _post_csv(self, period, content):
+        data = {"file": (io.BytesIO(content.encode("utf-8")), f"{period}.csv")}
+        return self.client.post(
+            f"/api/upload/{period}", data=data, content_type="multipart/form-data"
+        )
+
+    def _points(self, a, b):
+        return self.client.post("/api/points", json={"a": a, "b": b})
+
+    def test_points_and_pending_then_measured(self):
+        resp = self._points({"x": 20, "y": 50}, {"x": 80, "y": 50})
+        self.assertEqual(resp.status_code, 200)
+        conn = resp.get_json()["state"]["connectivity"]
+        self.assertEqual(conn["verdict"], "pending")
+        self.assertTrue(conn["has_necessary_group"])
+        self.assertEqual(len(conn["must_cut_groups"]), 1)
+
+        # 实测中段为积水 -> 已证实
+        m = self.client.post("/api/measured", json={
+            "xmin": 40, "ymin": 0, "xmax": 60, "ymax": 100, "kind": "water",
+        })
+        self.assertEqual(m.status_code, 200)
+        state = m.get_json()["state"]
+        self.assertEqual(state["connectivity"]["verdict"], "connected")
+        self.assertEqual(state["measured"]["kind"], "water")
+
+        # 清除实测 -> 回到待核
+        cleared = self.client.post("/api/measured", json={"clear": True})
+        self.assertIsNone(cleared.get_json()["state"]["measured"])
+        self.assertEqual(cleared.get_json()["state"]["connectivity"]["verdict"], "pending")
+
+    def test_measured_must_be_inside_bbox(self):
+        bad = self.client.post("/api/measured", json={
+            "xmin": -10, "ymin": 0, "xmax": 10, "ymax": 10, "kind": "dry",
+        })
+        self.assertEqual(bad.status_code, 400)
+        self.assertIn("核查范围内", bad.get_json()["error"])
+
+    def test_measured_kept_on_new_upload_and_recomputed(self):
+        self._points({"x": 20, "y": 50}, {"x": 80, "y": 50})
+        self.client.post("/api/measured", json={
+            "xmin": 40, "ymin": 0, "xmax": 60, "ymax": 100, "kind": "water",
+        })
+        state = self.client.get("/api/state").get_json()
+        self.assertEqual(state["connectivity"]["verdict"], "connected")
+        # 换交影像后实测保留，结论按新判读重算
+        self._post_csv("post", HEADER + "ALL,5,0,0,100,100,积水\n")
+        state2 = self.client.get("/api/state").get_json()
+        self.assertIsNotNone(state2["measured"])
+        self.assertEqual(state2["connectivity"]["verdict"], "connected")
+        # 新影像把选点 A 判为干地 -> 撤下结论并指出 A
+        self._post_csv("post", HEADER
+                       + "L,5,0,0,40,100,干地\n"
+                       + "R,5,40,0,100,100,积水\n")
+        conn = self.client.get("/api/state").get_json()["connectivity"]
+        self.assertTrue(conn["withdrawn"])
+        self.assertIn("选点A", conn["summary"])
+
+    def test_point_out_of_range_withdraws_verdict(self):
+        self._points({"x": 20, "y": 50}, {"x": 80, "y": 50})
+        self.client.post("/api/measured", json={
+            "xmin": 40, "ymin": 0, "xmax": 60, "ymax": 100, "kind": "water",
+        })
+        self.assertEqual(
+            self.client.get("/api/state").get_json()["connectivity"]["verdict"],
+            "connected",
+        )
+        # 缩小核查范围，B 落在范围外 -> 撤下结论并指出该点
+        self.client.post("/api/bbox", json={
+            "xmin": 0, "ymin": 0, "xmax": 50, "ymax": 100,
+        })
+        conn = self.client.get("/api/state").get_json()["connectivity"]
+        self.assertTrue(conn["withdrawn"])
+        self.assertIn("选点B", conn["summary"])
+        self.assertNotEqual(conn["verdict"], "connected")
+
+    def test_point_validation_and_clear(self):
+        bad = self._points({"x": "a", "y": 1}, {"x": 80, "y": 50})
+        self.assertEqual(bad.status_code, 400)
+        half = self._points({"x": 1}, None)
+        self.assertEqual(half.status_code, 400)
+        ok = self._points({"x": 20, "y": 50}, {"x": 80, "y": 50})
+        self.assertEqual(ok.get_json()["state"]["points"]["a"], [20, 50])
+        cleared = self._points(None, None)
+        self.assertEqual(cleared.get_json()["state"]["points"], {"a": None, "b": None})
+
+    def test_exclusion_recomputes_connectivity(self):
+        # 灾前低优先级积水 + 高优先级干地；灾后中段积水
+        self.client.post("/api/upload/pre", data={
+            "file": (io.BytesIO((
+                HEADER + "LOW,1,0,0,100,100,积水\nHIGH,5,0,0,100,100,干地\n"
+            ).encode()), "pre.csv"),
+        }, content_type="multipart/form-data")
+        self._post_csv("post", HEADER + "ALL,5,0,0,100,100,积水\n")
+        self._points({"x": 20, "y": 50}, {"x": 80, "y": 50})
+        self.assertEqual(
+            self.client.get("/api/state").get_json()["connectivity"]["verdict"],
+            "connected",
+        )
+        # 排除灾前 HIGH：灾前变积水，灾后仍积水 -> 结论保持已证实
+        resp = self.client.post("/api/exclusions", json={"pre": ["HIGH"], "post": []})
+        self.assertEqual(resp.get_json()["state"]["connectivity"]["verdict"], "connected")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

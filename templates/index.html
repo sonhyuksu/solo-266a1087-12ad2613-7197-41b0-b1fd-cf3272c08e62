@@ -88,6 +88,54 @@
         </div>
       </div>
     </section>
+
+    <!-- 4. 两点连通核查 -->
+    <section class="card" id="connect-card">
+      <h2><span class="step">4</span>两点连通核查（整数米选点）</h2>
+      <p class="hint">
+        完成两期核查后填写两个选点，按当前灾后判读判断两点是否相通。
+        连通按四点邻接：区块只有共享一段边才相连，仅角点相接不算。
+        判读区块覆盖包含左边、下边，不包含右边、上边。
+      </p>
+      <form id="points-form" class="bbox-form">
+        <label>选点 A · x<input type="number" step="1" id="point-ax" /></label>
+        <label>选点 A · y<input type="number" step="1" id="point-ay" /></label>
+        <label>选点 B · x<input type="number" step="1" id="point-bx" /></label>
+        <label>选点 B · y<input type="number" step="1" id="point-by" /></label>
+        <button type="submit" class="btn btn-primary">核查连通</button>
+        <button type="button" class="btn btn-link" id="points-clear">清除选点</button>
+      </form>
+
+      <div class="measured-box">
+        <h3>实测矩形（可选，只能补矩形内的冲突和缺判）</h3>
+        <form id="measured-form" class="bbox-form">
+          <label>xmin<input type="number" step="1" id="measured-xmin" /></label>
+          <label>ymin<input type="number" step="1" id="measured-ymin" /></label>
+          <label>xmax<input type="number" step="1" id="measured-xmax" /></label>
+          <label>ymax<input type="number" step="1" id="measured-ymax" /></label>
+          <label>实测结果
+            <select id="measured-kind">
+              <option value="dry">干地</option>
+              <option value="water">积水</option>
+            </select>
+          </label>
+          <button type="submit" class="btn btn-primary">设定实测</button>
+          <button type="button" class="btn btn-link" id="measured-clear">清除实测</button>
+        </form>
+        <p class="hint">
+          实测矩形须在核查范围内；实测只补矩形内的冲突和缺判，已有确定判读不变。
+          实测后两个选点都必须能确定为积水，否则撤下连通结论。
+        </p>
+        <div id="measured-status" class="status-line"></div>
+      </div>
+
+      <div id="connect-pending" class="pending">请先完成两期判读，再填写两个选点。</div>
+      <div id="connect-body" hidden>
+        <div id="connect-summary" class="connect-summary"></div>
+        <div id="connect-points" class="connect-points"></div>
+        <div id="connect-groups"></div>
+      </div>
+    </section>
   </main>
 
   <script src="{{ url_for('static', filename='app.js') }}"></script>

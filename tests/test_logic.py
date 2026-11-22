@@ -12,7 +12,10 @@ from app.logic import (  # noqa: E402
     MISSING,
     WATER,
     Record,
+    build_survey,
+    check_connectivity,
     compute,
+    make_measured_rect,
     parse_csv,
 )
 
@@ -180,6 +183,186 @@ class ComputeTests(unittest.TestCase):
         out = compute(records, bbox)
         blocks = out["blocks_by_cell"][f"{DRY}-{WATER}"]
         self.assertEqual(blocks[0]["pre_frames"], ["A"])
+
+
+class ConnectivityTests(unittest.TestCase):
+    BBOX = (0, 0, 100, 100)
+
+    def survey(self, post_records, pre_records=None):
+        if pre_records is None:
+            pre_records = [r("PRE", 5, 0, 0, 100, 100, DRY)]
+        return build_survey({"pre": pre_records, "post": post_records}, self.BBOX)
+
+    def test_corridor_of_water_is_connected(self):
+        s = self.survey([
+            r("C", 5, 40, 0, 60, 100, WATER),
+            r("L", 5, 0, 0, 40, 100, DRY),
+            r("R", 5, 60, 0, 100, 100, DRY),
+        ])
+        out = check_connectivity(s, (50, 10), (50, 90))
+        self.assertEqual(out["verdict"], "connected")
+        self.assertEqual(out["verdict_label"], "已证实")
+
+    def test_dry_barrier_disconnected_even_with_uncertain_passable(self):
+        s = self.survey([
+            r("L", 5, 0, 0, 40, 100, WATER),
+            r("D", 5, 40, 0, 60, 100, DRY),
+            r("R", 5, 60, 0, 100, 100, WATER),
+        ])
+        out = check_connectivity(s, (20, 50), (80, 50))
+        self.assertEqual(out["verdict"], "disconnected")
+        self.assertEqual(out["must_cut_groups"], [])
+
+    def test_missing_barrier_pending_with_necessary_group(self):
+        # 中段无覆盖（缺判）挡在两点之间
+        s = self.survey([
+            r("L", 5, 0, 0, 40, 100, WATER),
+            r("R", 5, 60, 0, 100, 100, WATER),
+        ])
+        out = check_connectivity(s, (20, 50), (80, 50))
+        self.assertEqual(out["verdict"], "pending")
+        self.assertTrue(out["has_necessary_group"])
+        self.assertEqual(len(out["must_cut_groups"]), 1)
+        g = out["must_cut_groups"][0]
+        self.assertEqual((g["xmin"], g["ymin"], g["xmax"], g["ymax"]), (40, 0, 60, 100))
+        self.assertEqual(len(out["uncertain_groups"]), 1)
+
+    def test_conflict_is_uncertain_and_grouped(self):
+        s = self.survey([
+            r("L", 5, 0, 0, 40, 100, WATER),
+            r("C1", 5, 40, 0, 60, 100, DRY),
+            r("C2", 5, 40, 0, 60, 100, WATER),
+            r("R", 5, 60, 0, 100, 100, WATER),
+        ])
+        out = check_connectivity(s, (20, 50), (80, 50))
+        self.assertEqual(out["verdict"], "pending")
+        self.assertTrue(out["has_necessary_group"])
+        self.assertEqual(len(out["uncertain_groups"]), 1)
+
+    def test_no_single_necessary_group(self):
+        # 中段 x20-30 有上下两条缺判通道，y40-60 为干地。
+        # 任一片缺判单独判成干地，另一片仍可通行，故没有单片必经。
+        post = [
+            r("A", 5, 0, 0, 20, 100, WATER),
+            r("B", 5, 30, 0, 50, 100, WATER),
+            r("D", 5, 20, 40, 30, 60, DRY),
+        ]
+        s = build_survey(
+            {"pre": [r("PRE", 5, 0, 0, 50, 100, DRY)], "post": post}, (0, 0, 50, 100)
+        )
+        out = check_connectivity(s, (10, 50), (40, 50))
+        self.assertEqual(out["verdict"], "pending")
+        self.assertFalse(out["has_necessary_group"])
+        self.assertEqual(len(out["uncertain_groups"]), 2)
+        self.assertIn("没有单片必经", out["summary"])
+
+    def test_measured_water_completes_connection(self):
+        s = self.survey([
+            r("L", 5, 0, 0, 40, 100, WATER),
+            r("R", 5, 60, 0, 100, 100, WATER),
+        ])
+        measured = [make_measured_rect(
+            {"xmin": 40, "ymin": 0, "xmax": 60, "ymax": 100, "kind": "water"}
+        )]
+        out = check_connectivity(s, (20, 50), (80, 50), measured)
+        self.assertEqual(out["verdict"], "connected")
+
+    def test_measured_dry_blocks(self):
+        s = self.survey([
+            r("L", 5, 0, 0, 40, 100, WATER),
+            r("R", 5, 60, 0, 100, 100, WATER),
+        ])
+        measured = [make_measured_rect(
+            {"xmin": 40, "ymin": 0, "xmax": 60, "ymax": 100, "kind": "dry"}
+        )]
+        out = check_connectivity(s, (20, 50), (80, 50), measured)
+        self.assertEqual(out["verdict"], "disconnected")
+
+    def test_measured_only_fills_conflict_and_missing(self):
+        # 已确定干地不被实测积水覆盖（实测只补冲突和缺判）
+        s = self.survey([
+            r("L", 5, 0, 0, 40, 100, WATER),
+            r("D", 5, 40, 0, 60, 100, DRY),
+            r("R", 5, 60, 0, 100, 100, WATER),
+        ])
+        measured = [make_measured_rect(
+            {"xmin": 40, "ymin": 0, "xmax": 60, "ymax": 100, "kind": "water"}
+        )]
+        out = check_connectivity(s, (20, 50), (80, 50), measured)
+        self.assertEqual(out["verdict"], "disconnected")
+
+    def test_withdraw_when_point_no_longer_water(self):
+        s = self.survey([r("W", 5, 0, 0, 100, 100, WATER)])
+        # B 在范围外 -> 撤下结论并指出该点
+        out = check_connectivity(s, (10, 10), (150, 10))
+        self.assertEqual(out["verdict"], "withdrawn")
+        self.assertEqual(out["verdict_label"], "已撤下")
+        self.assertTrue(out["withdrawn"])
+        self.assertFalse(out["points"]["b"]["valid"])
+        self.assertIn("选点B", out["summary"])
+
+        # B 改为干地判读 -> 撤下并指出 B
+        s2 = self.survey([
+            r("W", 5, 0, 0, 50, 100, WATER),
+            r("D", 5, 50, 0, 100, 100, DRY),
+        ])
+        out2 = check_connectivity(s2, (10, 10), (80, 10))
+        self.assertTrue(out2["withdrawn"])
+        self.assertIn("选点B", out2["summary"])
+
+    def test_measured_kind_validated(self):
+        with self.assertRaises(ValueError):
+            make_measured_rect({"xmin": 0, "ymin": 0, "xmax": 1, "ymax": 1, "kind": "x"})
+        with self.assertRaises(ValueError):
+            make_measured_rect({"xmin": 0.5, "ymin": 0, "xmax": 1, "ymax": 1, "kind": "dry"})
+
+    def test_measured_rect_refines_grid_edges(self):
+        # 两侧确定积水，中段 x30-70 缺判；实测只覆盖 x40-60。
+        # 未细化网格时实测会错误覆盖整个 x30-70 缺判区块，这里验证只剩
+        # x30-40 与 x60-70 两段缺判，且二者都是必经（串联）。
+        s = self.survey([
+            r("L", 5, 0, 0, 30, 100, WATER),
+            r("R", 5, 70, 0, 100, 100, WATER),
+        ])
+        measured = [make_measured_rect(
+            {"xmin": 40, "ymin": 0, "xmax": 60, "ymax": 100, "kind": "water"}
+        )]
+        out = check_connectivity(s, (20, 50), (80, 50), measured)
+        self.assertEqual(out["verdict"], "pending")
+        rects = sorted(
+            (g["xmin"], g["xmax"]) for g in out["uncertain_groups"]
+        )
+        self.assertEqual(rects, [(30, 40), (60, 70)])
+        self.assertTrue(out["has_necessary_group"])
+        self.assertEqual(len(out["must_cut_groups"]), 2)
+
+    def test_measured_rect_left_bottom_inside(self):
+        # 实测水块覆盖 [40,60)：点 (40,50) 在矩形内（左边计入），
+        # 点 (60,50) 已在矩形外（右边不计入）
+        s = self.survey([], pre_records=[r("PRE", 5, 0, 0, 100, 100, DRY)])
+        measured = [make_measured_rect(
+            {"xmin": 40, "ymin": 0, "xmax": 60, "ymax": 100, "kind": "water"}
+        )]
+        inside = check_connectivity(s, (40, 50), (50, 50), measured)
+        self.assertEqual(inside["verdict"], "connected")
+        edge = check_connectivity(s, (60, 50), (50, 50), measured)
+        self.assertFalse(edge["points"]["a"]["valid"])
+
+    def test_no_points_awaiting(self):
+        s = self.survey([r("W", 5, 0, 0, 100, 100, WATER)])
+        out = check_connectivity(s, None, None)
+        self.assertTrue(out["awaiting_points"])
+        self.assertNotIn("withdrawn", out)
+
+    def test_boundary_ownership_left_bottom(self):
+        # x=40 恰在两条判读区块的公共边上：判读覆盖包含左边，故该点属于 x>=40 的区块
+        s = self.survey([
+            r("L", 5, 0, 0, 40, 100, WATER),
+            r("R", 5, 40, 0, 100, 100, DRY),
+        ])
+        out = check_connectivity(s, (40, 50), (20, 50))
+        self.assertFalse(out["points"]["a"]["valid"])  # (40,50) 落在右侧干地
+        self.assertIn("干地", out["points"]["a"]["reason"])
 
 
 class CsvParseTests(unittest.TestCase):
