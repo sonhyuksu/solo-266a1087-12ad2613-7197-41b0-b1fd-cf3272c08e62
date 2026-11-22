@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>暴雨新增积水核查</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+</head>
+<body>
+  <header class="topbar">
+    <h1>暴雨新增积水核查</h1>
+    <p class="subtitle">灾前 / 灾后两期影像判读 · 矩形核查范围 · 整数米坐标 · 逐处最高优先级覆盖判定</p>
+  </header>
+
+  <main class="container">
+    <div id="global-error" class="alert alert-error" hidden></div>
+    <div id="global-ok" class="alert alert-ok" hidden></div>
+
+    <!-- 1. 核查范围 -->
+    <section class="card">
+      <h2><span class="step">1</span>矩形核查范围</h2>
+      <form id="bbox-form" class="bbox-form">
+        <label>xmin（西）<input type="number" step="1" id="bbox-xmin" required /></label>
+        <label>ymin（南）<input type="number" step="1" id="bbox-ymin" required /></label>
+        <label>xmax（东）<input type="number" step="1" id="bbox-xmax" required /></label>
+        <label>ymax（北）<input type="number" step="1" id="bbox-ymax" required /></label>
+        <button type="submit" class="btn btn-primary">设定范围</button>
+      </form>
+      <p class="hint">要求 xmin &lt; xmax、ymin &lt; ymax；所有 CSV 矩形须与范围同一投影、整数米。</p>
+      <div id="bbox-status" class="status-line"></div>
+    </section>
+
+    <!-- 2. 两期上传 -->
+    <section class="card">
+      <h2><span class="step">2</span>两期判读 CSV（每期最多 40 条）</h2>
+      <div class="period-grid">
+        <div class="period-card" id="period-pre">
+          <h3>灾前期（pre）</h3>
+          <form class="upload-form" data-period="pre">
+            <input type="file" name="file" accept=".csv,text/csv" />
+            <button type="submit" class="btn btn-primary">上传灾前 CSV</button>
+            <a class="btn btn-link sample-link" href="/api/sample/pre">下载示例</a>
+          </form>
+          <div class="upload-status" data-status="pre"></div>
+          <div class="frame-exclude" data-exclude="pre" hidden>
+            <h4>临时排除影像（取消勾选即参与计算）</h4>
+            <div class="frame-list"></div>
+          </div>
+        </div>
+        <div class="period-card" id="period-post">
+          <h3>灾后期（post）</h3>
+          <form class="upload-form" data-period="post">
+            <input type="file" name="file" accept=".csv,text/csv" />
+            <button type="submit" class="btn btn-primary">上传灾后 CSV</button>
+            <a class="btn btn-link sample-link" href="/api/sample/post">下载示例</a>
+          </form>
+          <div class="upload-status" data-status="post"></div>
+          <div class="frame-exclude" data-exclude="post" hidden>
+            <h4>临时排除影像（取消勾选即参与计算）</h4>
+            <div class="frame-list"></div>
+          </div>
+        </div>
+      </div>
+      <p class="hint">表头：片号, 优先级, xmin, ymin, xmax, ymax, 判读结果（干地/积水）。优先级为整数，数值越大优先级越高。上传失败不会清空当前结果。</p>
+    </section>
+
+    <!-- 3. 核查结果 -->
+    <section class="card" id="result-card">
+      <h2><span class="step">3</span>两期状态组合面积（平方米，每处只计一次）</h2>
+      <div id="result-pending" class="pending">
+        请先设定核查范围并完成两期 CSV 上传，结果将自动计算。
+      </div>
+      <div id="result-body" hidden>
+        <div class="summary" id="summary"></div>
+        <div class="table-wrap">
+          <table class="matrix" id="matrix-table">
+            <thead></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <p class="hint">点击带面积的格子查看对应区块的矩形坐标，以及两期各自最高优先级的全部片号。高亮格为「新增积水」（灾后积水且灾前非积水）。</p>
+        <div id="detail-panel" class="detail-panel" hidden>
+          <div class="detail-head">
+            <h3 id="detail-title"></h3>
+            <button class="btn btn-link" id="detail-close" type="button">关闭</button>
+          </div>
+          <div id="detail-content"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

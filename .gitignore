@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# 本地引导的隔离依赖（容器内由 requirements.txt 安装）
+.deps/
+.bootstrap/
+
+# Env / editor
+.env
+.idea/
+.vscode/
+*.swp
+
+# OS
+.DS_Store

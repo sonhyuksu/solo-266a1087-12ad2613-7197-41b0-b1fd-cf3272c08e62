@@ -1,0 +1,10 @@
+services:
+  water-survey:
+    build: .
+    image: water-survey:latest
+    container_name: water-survey
+    ports:
+      - "5000:5000"
+    restart: unless-stopped
+    # 会话状态保存在单容器内存中（cookie 仅存随机会话 ID），无需额外环境变量。
+    # 如需多实例水平扩展，请把 app/app.py 中的 _sessions 换成 Redis 等共享存储。
